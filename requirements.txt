@@ -1,0 +1,4 @@
+numpy
+tifffile
+boto3
+botocore
