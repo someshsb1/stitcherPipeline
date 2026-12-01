@@ -32,7 +32,7 @@ External tools:
 Make scripts executable:
 
 ```bash
-chmod +x *.sh *.py run_A2/*.sh run_A3/*.sh run_A4/*.sh
+chmod +x *.sh *.py
 ```
 
 ## Quick Start
@@ -275,12 +275,10 @@ Enable:
 
 ```bash
 ENABLE_VALIDATE=1
-EXPECTED_SLICES=
+EXPECTED_SLICES=271
 ```
 
 The pipeline runs `check_pipeline_outputs.py` to check expected TIFF, JP2, mosaic-corrected, and SWC slice counts.
-
-Leave `EXPECTED_SLICES` blank to validate the active range, calculated as `Z_END - Z_START + 1`. Set it explicitly only when validating a different expected count.
 
 When a pipeline stage is enabled, validation marks that stage as required. For example, `ENABLE_IMAGE_STITCH=1` requires JP2 outputs, `KEEP_TIFF=1` also requires TIFF outputs, `MOSAIC_MODE=on` requires mosaic-corrected outputs, and `ENABLE_SWC_STITCH=1` requires SWC slice outputs.
 
@@ -353,8 +351,9 @@ SWC_SCALE_RADIUS=1
 
 ## Key Utilities
 
-- `run_pipeline.sh`: config-driven entrypoint for image stitching, optional mosaic correction, optional SWC stitching, and validation.
-- `bigstitcher_xml.py`: shared BigStitcher XML transform parser used by SWC stitching and SWC validation.
+- `run_pipeline.sh`: config-driven entrypoint for image stitching, optional mosaic correction, optional SWC/barcode stitching, and validation.
+- `stitch_barcodes.py`: stitches per-tile decoded barcode Parquet files into exact mosaic coordinates, outputting companion per-slice SWC point clouds and spatial Parquet tables (see [BARCODE_OVERLAY_README.md](BARCODE_OVERLAY_README.md)).
+- `bigstitcher_xml.py`: shared BigStitcher XML transform parser used by SWC stitching, barcode stitching, and validation.
 - `correct_mosaic_tif.py`: applies a saved or computed row/column correction model to one stitched TIFF.
 - `build_mosaic_correction_model.py`: builds a reusable correction model from selected stitched TIFF slices.
 - `run_mosaic_correction_existing_tifs.sh`: applies mosaic correction to already generated stitched TIFFs.

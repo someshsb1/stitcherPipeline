@@ -3,9 +3,14 @@
 Stitch per-position SWC detections into the same mosaic coordinate frame as
 stitcher.py outputs.
 
-For this dataset:
+For Position-style datasets:
   Position001_scaled.swc -> XML tile 0
   Position002_scaled.swc -> XML tile 1
+  ...
+
+For microscope field-style datasets:
+  *_F0000_*_skeletons.swc -> XML tile 0 when --position_base 0 is used
+  *_F0001_*_skeletons.swc -> XML tile 1 when --position_base 0 is used
   ...
 
 The default placement mode matches stitcher.py's default image placement:
@@ -21,13 +26,17 @@ from pathlib import Path
 from bigstitcher_xml import load_bigstitcher_translations
 
 POS_RE = re.compile(r"Position(\d+)", re.IGNORECASE)
+FIELD_RE = re.compile(r"(?:^|_)F(\d+)(?:_|$)", re.IGNORECASE)
 
 
 def position_from_path(path):
     match = POS_RE.search(path.name)
-    if not match:
-        return None
-    return int(match.group(1))
+    if match:
+        return int(match.group(1))
+    match = FIELD_RE.search(path.name)
+    if match:
+        return int(match.group(1))
+    return None
 
 
 def swc_files(swc_dir, pattern):
@@ -136,13 +145,14 @@ def write_slice_swcs(out_dir, rows, header, z_start, z_end, mode, offset, prefix
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Stitch PositionNNN SWC files with BigStitcher tile translations.")
-    ap.add_argument("--swc_dir", required=True, help="Directory containing PositionNNN_scaled.swc files")
+    ap = argparse.ArgumentParser(description="Stitch per-tile SWC files with BigStitcher tile translations.")
+    ap.add_argument("--swc_dir", required=True, help="Directory containing per-tile SWC files")
     ap.add_argument("--xml", required=True, help="BigStitcher dataset XML")
     ap.add_argument("--out", default="", help="Optional combined stitched SWC output path")
     ap.add_argument("--pattern", default="Position*_scaled.swc", help="Input SWC glob under --swc_dir")
     ap.add_argument("--xml_channel", type=int, default=0, help="XML channel to read transforms from")
-    ap.add_argument("--position_base", type=int, default=1, help="XML tile = PositionNNN - position_base")
+    ap.add_argument("--position_base", type=int, default=1,
+                    help="XML tile = parsed tile id - position_base. Use 1 for Position001, 0 for F0000.")
     ap.add_argument("--origin", choices=("all_tiles", "swc_tiles", "none"), default="all_tiles",
                     help="Origin normalization. all_tiles matches full stitched mosaics.")
     ap.add_argument("--placement", choices=("integer", "subpixel"), default="integer",
@@ -180,7 +190,7 @@ def main():
     for path in files:
         pos = position_from_path(path)
         if pos is None:
-            print("WARN: skipping file without PositionNNN in name: {}".format(path), file=sys.stderr)
+            print("WARN: skipping file without PositionNNN or F#### in name: {}".format(path), file=sys.stderr)
             continue
         tile = pos - args.position_base
         tr = tile_to_translation.get(tile)
@@ -282,3 +292,4 @@ def main():
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

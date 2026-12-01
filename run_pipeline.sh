@@ -22,6 +22,11 @@ CONFIG="$1"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# Ensure a modern python environment with tifffile / zarr is used if available
+if [[ -x "/home/someshbalani/miniforge3/bin/python3" ]]; then
+  export PATH="/home/someshbalani/miniforge3/bin:$PATH"
+fi
+
 # shellcheck disable=SC1090
 source "$CONFIG"
 
@@ -202,9 +207,14 @@ run_check() {
   fi
 
   if [[ "${ENABLE_SWC_STITCH:-0}" == "1" ]]; then
-    check_required SWC_INPUT_DIR || ok=1
-    [[ -n "${SWC_INPUT_DIR:-}" ]] && check_path_dir SWC_INPUT_DIR "$SWC_INPUT_DIR" || ok=1
-    check_path_dir_or_parent SWC_SLICE_DIR "${SWC_SLICE_DIR:-${SWC_OUT_DIR:-./swc_stitched}/slices}" || ok=1
+    local b_in="${BARCODE_INPUT_DIR:-${SWC_INPUT_DIR:-}}"
+    if [[ -z "$b_in" ]]; then
+      echo "ERROR missing required setting: SWC_INPUT_DIR or BARCODE_INPUT_DIR" >&2
+      ok=1
+    else
+      check_path_dir SWC_INPUT_DIR "$b_in" || ok=1
+    fi
+    check_path_dir_or_parent SWC_SLICE_DIR "${SWC_SLICE_DIR:-${SWC_OUT_DIR:-${OUT_ROOT}/swc_stitched}/slices}" || ok=1
   fi
 
   if [[ "$ok" -ne 0 ]]; then
@@ -316,6 +326,10 @@ run_image_stitch() {
   export XML_CHANNEL="${XML_CHANNEL:-0}"
   export FORCE_OFFSET="${FORCE_OFFSET:-0}"
   export OVERLAP="${OVERLAP:-max}"
+  export FEATHER_PX="${FEATHER_PX:-200}"
+  export FLATFIELD_PROFILE="${FLATFIELD_PROFILE:-}"
+  export SLICES="${SLICES:-}"
+  export TILE_CROP="${TILE_CROP:-}"
   export DIRECT_FROM_STACKS="${DIRECT_FROM_STACKS:-1}"
   export RETRIES="${RETRIES:-10}"
   export BACKOFF="${BACKOFF:-0.5}"
@@ -421,7 +435,7 @@ PY
     mosaic_bool_args+=(--normalize_factor)
   fi
 
-  if [[ "${MOSAIC_OVERWRITE_MODEL:-0}" == "1" || ! -f "$MOSAIC_MODEL_NPZ" ]]; then
+  if [[ "${MOSAIC_OVERWRITE_MODEL:-${OVERWRITE:-0}}" == "1" || ! -f "$MOSAIC_MODEL_NPZ" ]]; then
     python3 "$SCRIPT_DIR/build_mosaic_correction_model.py" \
       --list "$all_tifs" \
       --out "$MOSAIC_MODEL_NPZ" \
@@ -440,7 +454,7 @@ PY
   MOSAIC_MODEL_NPZ="$MOSAIC_MODEL_NPZ" \
   WRITE_JP2="${MOSAIC_WRITE_JP2:-1}" \
   KEEP_TIFF="${MOSAIC_KEEP_TIFF:-1}" \
-  OVERWRITE="${MOSAIC_OVERWRITE_OUTPUTS:-0}" \
+  OVERWRITE="${MOSAIC_OVERWRITE_OUTPUTS:-${OVERWRITE:-0}}" \
   JOBS="${MOSAIC_JOBS:-1}" \
   KDU_THREADS="${MOSAIC_KDU_THREADS:-8}" \
   MOSAIC_SIGMA_X="${MOSAIC_SIGMA_X:-454}" \
@@ -454,36 +468,63 @@ PY
 }
 
 run_swc_stitch() {
-  required SWC_INPUT_DIR
+  local barcode_input="${BARCODE_INPUT_DIR:-${SWC_INPUT_DIR:-}}"
   required DATASET_XML
 
-  local swc_slice_dir="${SWC_SLICE_DIR:-${SWC_OUT_DIR:-./swc_stitched}/slices}"
+  if [[ -z "$barcode_input" ]]; then
+    echo "ERROR: provide SWC_INPUT_DIR or BARCODE_INPUT_DIR" >&2
+    exit 2
+  fi
+
+  local swc_slice_dir="${SWC_SLICE_DIR:-${SWC_OUT_DIR:-${OUT_ROOT}/swc_stitched}/slices}"
   mkdir -p "$swc_slice_dir"
 
-  local cmd=(
-    python3 "$SCRIPT_DIR/stitch_swc.py"
-    --swc_dir "$SWC_INPUT_DIR"
-    --xml "$DATASET_XML"
-    --pattern "${SWC_PATTERN:-Position*_scaled.swc}"
-    --xml_channel "${XML_CHANNEL:-0}"
-    --position_base "${SWC_POSITION_BASE:-1}"
-    --origin "${SWC_ORIGIN:-all_tiles}"
-    --placement "${SWC_PLACEMENT:-integer}"
-    --scale_x "${SWC_SCALE_X:-1}"
-    --scale_y "${SWC_SCALE_Y:-1}"
-    --scale_z "${SWC_SCALE_Z:-1}"
-    --scale_radius "${SWC_SCALE_RADIUS:-${SWC_SCALE_X:-1}}"
-    --split_z_dir "$swc_slice_dir"
-    --z_start "${Z_START:-1}"
-    --z_end "${Z_END:-271}"
-    --z_to_slice "${SWC_Z_TO_SLICE:-round}"
-    --z_offset "${SWC_Z_OFFSET:-0}"
-    --slice_prefix "${GROUP}_${CH}"
-  )
-  if [[ "${SWC_APPLY_Z_TRANSFORM:-0}" == "1" ]]; then
-    cmd+=(--apply_z_transform)
+  # Check if input directory contains Parquet barcode spots or legacy SWC files
+  if ls "$barcode_input"/Position*.parquet >/dev/null 2>&1 || ls "$barcode_input"/*/Position*.parquet >/dev/null 2>&1; then
+    local parquet_slice_dir="${BARCODE_PARQUET_DIR:-${OUT_ROOT}/spatial_parquet/slices}"
+    mkdir -p "$parquet_slice_dir"
+    echo "Stitching barcode spots from Parquet ($barcode_input)..."
+    local bcmd=(
+      python3 "$SCRIPT_DIR/stitch_barcodes.py"
+      --barcode_dir "$barcode_input"
+      --xml "$DATASET_XML"
+      --xml_channel "${XML_CHANNEL:-0}"
+      --position_base "${SWC_POSITION_BASE:-1}"
+      --tile_crop "${TILE_CROP:-56,2720,0,2492}"
+      --z_start "${Z_START:-1}"
+      --z_end "${Z_END:-201}"
+      --slice_prefix "${GROUP}_${CH}"
+      --out_swc_dir "$swc_slice_dir"
+      --out_parquet_dir "$parquet_slice_dir"
+      --workers "${BARCODE_WORKERS:-16}"
+    )
+    "${bcmd[@]}"
+  else
+    local cmd=(
+      python3 "$SCRIPT_DIR/stitch_swc.py"
+      --swc_dir "$barcode_input"
+      --xml "$DATASET_XML"
+      --pattern "${SWC_PATTERN:-Position*_scaled.swc}"
+      --xml_channel "${XML_CHANNEL:-0}"
+      --position_base "${SWC_POSITION_BASE:-1}"
+      --origin "${SWC_ORIGIN:-all_tiles}"
+      --placement "${SWC_PLACEMENT:-integer}"
+      --scale_x "${SWC_SCALE_X:-1}"
+      --scale_y "${SWC_SCALE_Y:-1}"
+      --scale_z "${SWC_SCALE_Z:-1}"
+      --scale_radius "${SWC_SCALE_RADIUS:-${SWC_SCALE_X:-1}}"
+      --split_z_dir "$swc_slice_dir"
+      --z_start "${Z_START:-1}"
+      --z_end "${Z_END:-271}"
+      --z_to_slice "${SWC_Z_TO_SLICE:-round}"
+      --z_offset "${SWC_Z_OFFSET:-0}"
+      --slice_prefix "${GROUP}_${CH}"
+    )
+    if [[ "${SWC_APPLY_Z_TRANSFORM:-0}" == "1" ]]; then
+      cmd+=(--apply_z_transform)
+    fi
+    "${cmd[@]}"
   fi
-  "${cmd[@]}"
 }
 
 run_validate() {
@@ -514,6 +555,8 @@ run_validate() {
     --group "$GROUP" \
     --ch "$CH" \
     --expected_slices "$expected_slices" \
+    --z_start "${Z_START:-1}" \
+    --z_end "${Z_END:-${EXPECTED_SLICES:-201}}" \
     "${optional_args[@]}" \
     "${validate_args[@]}"
 }
@@ -562,8 +605,12 @@ if [[ "${ENABLE_SWC_STITCH:-0}" == "1" ]]; then
   run_stage "SWC stitching" run_swc_stitch
 fi
 
-if [[ "${ENABLE_VALIDATE:-1}" == "1" ]]; then
+if [[ "${ENABLE_VALIDATE:-1}" == "1" && "${DRY_RUN:-0}" != "1" ]]; then
   run_stage "validation" run_validate
+elif [[ "${DRY_RUN:-0}" == "1" ]]; then
+  echo
+  echo "===== validation ====="
+  echo "Skipped validation (DRY_RUN=1)"
 fi
 
 echo

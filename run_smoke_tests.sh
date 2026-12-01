@@ -7,6 +7,13 @@ trap 'rm -rf "$TMP_ROOT"' EXIT
 
 echo "Smoke test workspace: $TMP_ROOT"
 
+# Ensure a modern python environment with tifffile / zarr is used if available
+if ! command -v python3 >/dev/null 2>&1 || ! python3 -c "import tifffile" >/dev/null 2>&1; then
+  if [[ -x "/home/someshbalani/miniforge3/bin/python3" ]]; then
+    export PATH="/home/someshbalani/miniforge3/bin:$PATH"
+  fi
+fi
+
 if ! python3 -c "import numpy, tifffile" >/dev/null 2>&1; then
   echo "SKIP: smoke tests require numpy and tifffile. Install with: pip install -r requirements.txt"
   exit 0

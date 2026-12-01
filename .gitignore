@@ -1,0 +1,20 @@
+__pycache__/
+*.py[cod]
+.env
+*.log
+*.tmp
+*.memmap
+.DS_Store
+.vscode/
+
+# Generated pipeline outputs should live outside the repo.
+stitched_outputs/
+mosaic_corrected/
+swc_outputs/
+
+# Large binary flatfield profiles, registration XMLs, test images, and legacy archive
+*.npy
+*.png
+*.jpg
+*.xml
+legacy_backup/

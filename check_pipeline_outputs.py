@@ -54,6 +54,8 @@ def main():
     ap.add_argument("--group", required=True)
     ap.add_argument("--ch", required=True)
     ap.add_argument("--expected_slices", type=int, default=271)
+    ap.add_argument("--z_start", type=int, default=None)
+    ap.add_argument("--z_end", type=int, default=None)
     ap.add_argument("--mosaic_root", default="")
     ap.add_argument("--swc_slice_dir", default="")
     ap.add_argument("--require_tiff", action="store_true")
@@ -62,7 +64,10 @@ def main():
     ap.add_argument("--require_swc", action="store_true")
     args = ap.parse_args()
 
-    expected = set(range(1, args.expected_slices + 1))
+    if args.z_start is not None and args.z_end is not None:
+        expected = set(range(args.z_start, args.z_end + 1))
+    else:
+        expected = set(range(1, args.expected_slices + 1))
     ok = True
 
     jp2_path, jp2 = collect_slices(args.out_root, args.group, args.ch, "JP2", "stitched.jp2")

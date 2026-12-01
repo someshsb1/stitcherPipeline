@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate per-slice stitched SWCs against source Position SWCs and XML transforms."""
+"""Validate per-slice stitched SWCs against source SWCs and XML transforms."""
 
 import argparse
 import math
@@ -11,6 +11,7 @@ from bigstitcher_xml import load_bigstitcher_translations
 
 
 POS_RE = re.compile(r"Position(\d+)", re.IGNORECASE)
+FIELD_RE = re.compile(r"(?:^|_)F(\d+)(?:_|$)", re.IGNORECASE)
 SLICE_RE = re.compile(r"slice(\d+)", re.IGNORECASE)
 
 
@@ -63,6 +64,9 @@ def key(row):
 
 def position_from_path(path):
     match = POS_RE.search(path.name)
+    if match:
+        return int(match.group(1))
+    match = FIELD_RE.search(path.name)
     return int(match.group(1)) if match else None
 
 
@@ -79,13 +83,14 @@ def range_text(values):
 
 def main():
     ap = argparse.ArgumentParser(description="Validate stitched per-slice SWCs.")
-    ap.add_argument("--swc_dir", required=True, help="Source PositionNNN_scaled.swc directory")
+    ap.add_argument("--swc_dir", required=True, help="Source per-tile SWC directory")
     ap.add_argument("--slice_dir", required=True, help="Stitched per-slice SWC output directory")
     ap.add_argument("--xml", required=True, help="BigStitcher XML")
     ap.add_argument("--pattern", default="Position*_scaled.swc")
     ap.add_argument("--slice_pattern", default="A3_ch04_slice*.swc")
     ap.add_argument("--xml_channel", type=int, default=0)
-    ap.add_argument("--position_base", type=int, default=1)
+    ap.add_argument("--position_base", type=int, default=1,
+                    help="Use 1 for Position001-style names, 0 for F0000-style names")
     ap.add_argument("--origin", choices=("all_tiles", "swc_tiles", "none"), default="all_tiles")
     ap.add_argument("--placement", choices=("integer", "subpixel"), default="integer")
     ap.add_argument("--scale_x", type=float, default=9.0666666667)
@@ -274,3 +279,4 @@ def main():
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

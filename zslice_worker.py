@@ -34,17 +34,23 @@ warnings.filterwarnings("ignore", message=".*invalid page offset.*")
 # -------------------------
 # Helpers
 # -------------------------
-FOV_RE = re.compile(r"(?:^|[_-])F(\d{4})(?:[_-]|$)", re.IGNORECASE)
+FOV_RE = re.compile(r"(?:Position|F|[_-]P|[_-]F)?(\d+)", re.IGNORECASE)
 
 
 def fov_from_name(fn):
-    m = FOV_RE.search(fn)
-    return ("F" + m.group(1)) if m else "FUNKNOWN"
+    m = re.search(r"(?:Position|F)(\d+)", fn, re.IGNORECASE)
+    if m:
+        if "position" in fn.lower():
+            return "Position{:03d}".format(int(m.group(1)))
+        return "F{:04d}".format(int(m.group(1)))
+    m = re.search(r"(\d+)", fn)
+    if m:
+        return "F{:04d}".format(int(m.group(1)))
+    return "FUNKNOWN"
 
 
 def safe_makedirs(p):
-    if not os.path.isdir(p):
-        os.makedirs(p)
+    os.makedirs(p, exist_ok=True)
 
 
 def _parse_s3_url(url):
@@ -80,7 +86,7 @@ def _normalize_s3_endpoint(url):
         if parsed.path not in ("", "/"):
             raise ValueError(
                 "S3 endpoint must be scheme://host[:port] only (no path after host); got {!r}. "
-                "Example: https://minio.example.org:9000".format(url)
+                "Example: https://143.48.220.234".format(url)
             )
     return url
 
@@ -591,7 +597,10 @@ def main():
 
     ap.add_argument("--xml_channel", type=int, default=0)
     ap.add_argument("--force_offset", type=int, default=0)
-    ap.add_argument("--overlap", default="max", choices=["overwrite", "max"])
+    ap.add_argument("--overlap", default="max", choices=["overwrite", "max", "blend"])
+    ap.add_argument("--feather_px", type=int, default=200)
+    ap.add_argument("--flatfield_profile", default="", help="Path to 2D flat-field profile (.npy)")
+    ap.add_argument("--tile_crop", default="", help="Crop each input tile: y0,y1,x0,x1")
 
     ap.add_argument("--page_timeout", type=float, default=25.0)
     ap.add_argument("--retries", type=int, default=5)
@@ -654,18 +663,22 @@ def main():
             in_dir = wl_dir
             scan_dir = wl_dir
             recursive_scan = False
-        else:
+        elif os.path.isdir(group_dir):
             in_dir = wl_dir
             scan_dir = group_dir
             recursive_scan = True
-            if os.path.isdir(group_dir):
-                if args.input_subdir:
-                    print("INFO: scanning under {} (input_subdir={})".format(group_dir, args.input_subdir))
-                else:
-                    print("WARN: missing input folder {}, falling back to recursive scan under {}".format(wl_dir, group_dir))
+            if args.input_subdir:
+                print("INFO: scanning under {} (input_subdir={})".format(group_dir, args.input_subdir))
             else:
-                print("ERROR: missing input folder:", group_dir)
-                return 2
+                print("WARN: missing input folder {}, falling back to recursive scan under {}".format(wl_dir, group_dir))
+        elif os.path.isdir(base_root):
+            in_dir = base_root
+            scan_dir = base_root
+            recursive_scan = True
+            print("INFO: scanning directly under base input root: {}".format(base_root))
+        else:
+            print("ERROR: missing input folder:", group_dir)
+            return 2
 
     slice_tag = "slice{:04d}".format(args.slice)
     out_root_abs = os.path.abspath(args.out_root)
@@ -759,6 +772,10 @@ def main():
 
         elif recursive_scan:
             wl_token = (args.wl or "").lower()
+            # Check for Zarr stores
+            zarr_stores = glob.glob(os.path.join(scan_dir, "Position*.zarr")) + glob.glob(os.path.join(scan_dir, "*", "Position*.zarr"))
+            if zarr_stores:
+                stacks.extend(zarr_stores)
             exts = ("tif", "tiff", "TIF", "TIFF")
             wl_pats = []
             any_pats = []
@@ -786,6 +803,9 @@ def main():
                         stacks.append(os.path.join(root, fn))
         else:
             for ent in os.scandir(scan_dir):
+                if ent.is_dir() and ent.name.endswith(".zarr"):
+                    stacks.append(ent.path)
+                    continue
                 if not ent.is_file():
                     continue
                 low = ent.name.lower()
@@ -798,7 +818,7 @@ def main():
 
     stacks = sorted(set(stacks))
     if not stacks:
-        log("ERROR: no .tif stacks found under {}\n".format(scan_dir))
+        log("ERROR: no .tif or .zarr stacks found under {}\n".format(scan_dir))
         lf.close()
         return 3
 
@@ -810,7 +830,8 @@ def main():
         page0 = args.slice - 1
         ok = 0
         miss = 0
-        for p in stacks:
+
+        def _extract_tile(p):
             base = os.path.basename(p)
             fov = fov_from_name(base)
             out_fov_dir = os.path.join(work_slice_root, fov)
@@ -820,40 +841,64 @@ def main():
             out_tile = os.path.join(out_fov_dir, "{}_{}.tif".format(stem, slice_tag))
 
             if args.skip_existing_tiles and os.path.exists(out_tile):
-                ok += 1
-                continue
+                return True, base, "skipped"
 
-            src, close_fn, open_err = open_stack_for_read(p, args, s3_holder, stage_root, log)
-            if src is None:
-                miss += 1
-                log("MISS {} ({}): {}\n".format(slice_tag, base, open_err))
-                continue
-
-            try:
-                img, err = read_page_u16_best_effort(
-                    src, page0,
-                    retries=args.retries,
-                    backoff_s=args.backoff,
-                    timeout_s=args.page_timeout
-                )
-            finally:
+            is_zarr = p.endswith(".zarr") or os.path.exists(os.path.join(p, "zarr.json"))
+            if is_zarr:
                 try:
-                    if close_fn:
-                        close_fn()
-                except Exception:
-                    pass
+                    from zarr_reader import read_zarr_slice
+                    img = read_zarr_slice(p, page0)
+                    err = None
+                except Exception as ze:
+                    img = None
+                    err = "zarr_read_failed: {}".format(str(ze))
+            else:
+                src, close_fn, open_err = open_stack_for_read(p, args, s3_holder, stage_root, log)
+                if src is None:
+                    return False, base, open_err
+                try:
+                    img, err = read_page_u16_best_effort(
+                        src, page0,
+                        retries=args.retries,
+                        backoff_s=args.backoff,
+                        timeout_s=args.page_timeout
+                    )
+                finally:
+                    try:
+                        if close_fn:
+                            close_fn()
+                    except Exception:
+                        pass
 
             if img is None:
-                miss += 1
-                log("MISS {} ({}): {}\n".format(slice_tag, base, err))
-                continue
+                return False, base, err
 
             try:
                 t.imwrite(out_tile, img)
-                ok += 1
+                return True, base, "ok"
             except Exception as e:
-                miss += 1
-                log("FAIL_WRITE {}: {} err={}\n".format(base, out_tile, str(e)))
+                return False, base, "FAIL_WRITE {}: {} err={}".format(base, out_tile, str(e))
+
+        extract_threads = int(os.environ.get("EXTRACT_THREADS", "16"))
+        if extract_threads > 1 and len(stacks) > 1:
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+            with ThreadPoolExecutor(max_workers=min(extract_threads, len(stacks))) as pool:
+                futures = {pool.submit(_extract_tile, p): p for p in stacks}
+                for fut in as_completed(futures):
+                    ok_status, base, msg = fut.result()
+                    if ok_status:
+                        ok += 1
+                    else:
+                        miss += 1
+                        log("MISS {} ({}): {}\n".format(slice_tag, base, msg))
+        else:
+            for p in stacks:
+                ok_status, base, msg = _extract_tile(p)
+                if ok_status:
+                    ok += 1
+                else:
+                    miss += 1
+                    log("MISS {} ({}): {}\n".format(slice_tag, base, msg))
 
         log("EXTRACT_DONE slice={} ok_tiles={} missing_tiles={} total_stacks={}\n".format(
             args.slice, ok, miss, len(stacks)
@@ -878,9 +923,16 @@ def main():
         "--out", stitched_tif,
         "--tmp", tmp_root,
         "--overlap", args.overlap,
+        "--feather_px", str(args.feather_px),
         "--log", log_path.replace(".log", "_stitcher.log"),
         "--min_ok_frac", str(args.min_ok_frac),
     ]
+
+    if args.tile_crop:
+        stitch_cmd += ["--tile_crop", args.tile_crop]
+
+    if getattr(args, "flatfield_profile", None):
+        stitch_cmd += ["--flatfield_profile", os.path.abspath(args.flatfield_profile)]
 
     if args.direct_from_stacks:
         log("ERROR: direct_from_stacks is not supported with MinIO backend paths; use DIRECT_FROM_STACKS=0.\n")

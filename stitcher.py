@@ -323,6 +323,64 @@ def load_bigstitcher_maps(xml_path):
     return tile_channel_to_setup, setup_to_trans, xml_tiles, xml_channels
 
 
+def load_csv_tile_maps(csv_path, tile_index_base=0):
+    """
+    Load tile translation maps directly from a CSV file (e.g. tile_config.csv or tile_manifest.csv).
+    Returns:
+      tile_channel_to_setup[(tile:int, channel:int)] = setup_id(str)
+      setup_to_trans[setup_id(str)][transform_name] = 4x4 matrix
+      xml_tiles = set of tile ints
+      xml_channels = set of channel ints
+    """
+    import csv, io
+    with open(str(csv_path), "rb") as f:
+        raw = f.read()
+    for marker in [b",fov_index", b"tile_id,tile_index", b"id,x,y", b"tile,x,y"]:
+        idx = raw.find(marker)
+        if idx != -1:
+            raw = raw[idx:]
+            break
+    text = raw.decode("utf-8", "replace")
+    rows = list(csv.DictReader(io.StringIO(text)))
+    tile_channel_to_setup = {}
+    setup_to_trans = {}
+    xml_tiles = set()
+    xml_channels = {0}
+    for i, r in enumerate(rows):
+        if "fov_index" in r and r["fov_index"] != "":
+            tile_num = int(r["fov_index"]) if tile_index_base == 0 else int(r["fov_index"]) + 1
+        elif "id" in r and r["id"] != "":
+            tile_num = (int(r["id"]) - 1) if tile_index_base == 0 else int(r["id"])
+        elif "tile_index_1based" in r and r["tile_index_1based"] != "":
+            tile_num = (int(r["tile_index_1based"]) - 1) if tile_index_base == 0 else int(r["tile_index_1based"])
+        else:
+            tile_num = i
+        setup_id = str(i)
+        if "x" in r and "y" in r:
+            tx = float(r["x"])
+            ty = float(r["y"])
+            tz = float(r.get("z", 0.0))
+        elif "origin_x_um" in r and "origin_y_um" in r:
+            tx = float(r["origin_x_um"]) / 0.1102
+            ty = float(r["origin_y_um"]) / 0.1102
+            tz = float(r.get("origin_z_um", 0.0)) / 0.5
+        else:
+            continue
+        affine = np.array([
+            [1.0, 0.0, 0.0, tx],
+            [0.0, 1.0, 0.0, ty],
+            [0.0, 0.0, 1.0, tz],
+            [0.0, 0.0, 0.0, 1.0]
+        ], dtype=np.float64)
+        tile_channel_to_setup[(tile_num, 0)] = setup_id
+        setup_to_trans[setup_id] = {
+            "Stitching Transform": affine,
+            "Translation to Initial Grid": np.eye(4, dtype=np.float64)
+        }
+        xml_tiles.add(tile_num)
+    return tile_channel_to_setup, setup_to_trans, xml_tiles, xml_channels
+
+
 def get_translation(trans_map, logger=None):
     """
     Prefer initial grid translation when available, fallback to regular grid.
@@ -349,18 +407,26 @@ def get_translation(trans_map, logger=None):
 # ----------------------------
 # File helpers
 # ----------------------------
-_F_RE = re.compile(r"F(\d+)$")
-_FOV_RE = re.compile(r"(?:^|[_-])F(\d{4})(?:[_-]|$)", re.IGNORECASE)
+_F_RE = re.compile(r"(?:Position|F|[_-]P|[_-]F)?(\d+)$", re.IGNORECASE)
+_FOV_RE = re.compile(r"(?:Position|F|[_-]P|[_-]F)(\d+)", re.IGNORECASE)
 
 def folder_tile_num(folder):
-    m = _F_RE.match(folder.name)
-    if not m:
-        raise ValueError("Folder '{}' not like F####".format(folder.name))
-    return int(m.group(1))
+    name = folder.name if hasattr(folder, "name") else str(folder)
+    m = re.search(r"(?:Position|F)(\d+)", name, re.IGNORECASE)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"(\d+)", name)
+    if m:
+        return int(m.group(1))
+    raise ValueError("Folder '{}' contains no recognizable tile number (e.g. Position### or F####)".format(name))
 
 
 def fov_from_name(name):
-    m = _FOV_RE.search(name)
+    name = str(name)
+    m = re.search(r"(?:Position|F)(\d+)", name, re.IGNORECASE)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"(\d+)", name)
     return int(m.group(1)) if m else None
 
 def setup_logger(log_path, verbose):
@@ -429,17 +495,227 @@ def shift_bilinear(img, dx, dy):
     return out
 
 
+def make_feather_weight(H, W, feather_px=164, feather_x=None, feather_y=None, channels=None):
+    """
+    Generate a 2D distance-transform cosine feathering weight mask for tile overlap blending.
+    Smoothly tapers to exactly 0.0 at outer borders, perfectly isotropic into corners.
+    """
+    fx = float(max(1, feather_x if feather_x is not None else feather_px))
+    y_dist = np.minimum(np.arange(H), H - 1 - np.arange(H)).astype(np.float32)
+    x_dist = np.minimum(np.arange(W), W - 1 - np.arange(W)).astype(np.float32)
+    d2d = np.minimum(y_dist[:, None], x_dist[None, :])
+    w2d = np.clip(d2d / fx, 0.0, 1.0)
+    w2d = (0.5 - 0.5 * np.cos(np.pi * w2d)).astype(np.float32)
+    if channels:
+        return w2d[:, :, None]
+    return w2d
+
+
+def solve_tile_gains(placements, ff_profile=None, tile_crop=None, ds=8, logger=None):
+    """
+    Solve inter-tile intensity gains across all tissue overlaps using LSQR.
+    """
+    try:
+        from scipy.sparse import lil_matrix
+        from scipy.sparse.linalg import lsqr
+    except ImportError:
+        if logger:
+            logger.warning("scipy.sparse not available; skipping inter-tile gain balancing.")
+        return {p: 1.0 for p, *_ in placements}
+
+    if logger:
+        logger.info("Computing inter-tile gain balancing across {} tiles (ds={})...".format(len(placements), ds))
+
+    cy0 = tile_crop[0] if tile_crop else 0
+    cy1 = tile_crop[1] if tile_crop else None
+    cx0 = tile_crop[2] if tile_crop else 0
+    cx1 = tile_crop[3] if tile_crop else None
+
+    ff_ds = ff_profile[::ds, ::ds] if ff_profile is not None else None
+
+    downsampled_tiles = {}
+    for p, tx, ty, H, W in placements:
+        try:
+            raw = tiff.imread(str(p))
+            if tile_crop:
+                raw = raw[cy0:cy1:ds, cx0:cx1:ds]
+            else:
+                raw = raw[::ds, ::ds]
+            raw = raw.astype(np.float32)
+            if ff_ds is not None:
+                raw = raw / ff_ds[:raw.shape[0], :raw.shape[1]]
+            downsampled_tiles[p] = raw
+        except Exception as e:
+            if logger:
+                logger.warning("Could not read thumbnail for {}: {}".format(p, e))
+
+    n_tiles = len(placements)
+    overlap_pairs = []
+
+    for i in range(n_tiles):
+        p1, tx1, ty1, H1, W1 = placements[i]
+        if p1 not in downsampled_tiles:
+            continue
+        for j in range(i + 1, n_tiles):
+            p2, tx2, ty2, H2, W2 = placements[j]
+            if p2 not in downsampled_tiles:
+                continue
+
+            ix_min = max(tx1, tx2)
+            ix_max = min(tx1 + W1, tx2 + W2)
+            iy_min = max(ty1, ty2)
+            iy_max = min(ty1 + H1, ty2 + H2)
+
+            if (ix_max - ix_min) > 40 and (iy_max - iy_min) > 40:
+                y1_0 = int(round((iy_min - ty1) / ds))
+                y1_1 = int(round((iy_max - ty1) / ds))
+                x1_0 = int(round((ix_min - tx1) / ds))
+                x1_1 = int(round((ix_max - tx1) / ds))
+
+                y2_0 = int(round((iy_min - ty2) / ds))
+                y2_1 = int(round((iy_max - ty2) / ds))
+                x2_0 = int(round((ix_min - tx2) / ds))
+                x2_1 = int(round((ix_max - tx2) / ds))
+
+                s1 = downsampled_tiles[p1][y1_0:y1_1, x1_0:x1_1]
+                s2 = downsampled_tiles[p2][y2_0:y2_1, x2_0:x2_1]
+                mh = min(s1.shape[0], s2.shape[0])
+                mw = min(s1.shape[1], s2.shape[1])
+                if mh > 3 and mw > 3:
+                    s1_sub = s1[:mh, :mw]
+                    s2_sub = s2[:mh, :mw]
+                    mask = (s1_sub > 60) & (s2_sub > 60)
+                    if np.sum(mask) > 30:
+                        med1 = np.median(s1_sub[mask])
+                        med2 = np.median(s2_sub[mask])
+                        if med1 > 30 and med2 > 30:
+                            log_diff = float(np.log(med1) - np.log(med2))
+                            weight = float(np.sqrt(np.sum(mask)))
+                            overlap_pairs.append((i, j, log_diff, weight))
+
+    if logger:
+        logger.info("Found {} overlapping tile pairs with strong tissue signal.".format(len(overlap_pairs)))
+
+    if overlap_pairs:
+        A = lil_matrix((len(overlap_pairs) + 1, n_tiles), dtype=np.float32)
+        b = np.zeros(len(overlap_pairs) + 1, dtype=np.float32)
+        for row_idx, (i, j, log_diff, weight) in enumerate(overlap_pairs):
+            A[row_idx, i] = weight
+            A[row_idx, j] = -weight
+            b[row_idx] = log_diff * weight
+        A[-1, :] = 1.0 / n_tiles
+        b[-1] = 0.0
+
+        res = lsqr(A.tocsr(), b, damp=0.2)
+        tile_gains = np.exp(-res[0])
+        tile_gains /= np.median(tile_gains)
+        tile_gains = np.clip(tile_gains, 0.40, 2.50)
+        if logger:
+            logger.info("Solved tile gains: min={:.3f}, max={:.3f}, std={:.3f}".format(
+                tile_gains.min(), tile_gains.max(), tile_gains.std()
+            ))
+        return {placements[i][0]: float(tile_gains[i]) for i in range(n_tiles)}
+    else:
+        if logger:
+            logger.info("No tissue overlap pairs found; using unity gains.")
+        return {p: 1.0 for p, *_ in placements}
+
+
+def apply_harmonic_degridding(canvas, pitch_x=2328.12, pitch_y=2330.35, workers=16, logger=None):
+    """
+    Apply 2D discrete delta harmonic notch filter across periodic tile lattice frequencies.
+    Uses multi-threaded 2D rfft2/irfft2 to eliminate discrete Fourier grid spikes without blurring.
+    """
+    try:
+        import scipy.fft as sfft
+    except ImportError:
+        if logger:
+            logger.warning("scipy.fft not available; skipping harmonic de-gridding.")
+        return
+
+    H, W = canvas.shape[:2]
+    dtype = canvas.dtype
+
+    pad_H = sfft.next_fast_len(H)
+    pad_W = sfft.next_fast_len(W)
+
+    if logger:
+        logger.info("Applying 2D discrete harmonic notch de-gridding on padded canvas ({}, {})...".format(pad_H, pad_W))
+
+    pad_canvas = np.zeros((pad_H, pad_W), dtype=np.float32)
+    pad_canvas[:H, :W] = canvas.astype(np.float32)
+
+    F = sfft.rfft2(pad_canvas, workers=workers)
+    del pad_canvas
+
+    fy_step = pad_H / float(pitch_y)
+    fx_step = pad_W / float(pitch_x)
+    r_notch = 3.0
+
+    n_notches = 0
+    for m in range(0, 16):
+        kx = m * fx_step
+        ikx = int(round(kx))
+        if ikx >= F.shape[1]:
+            break
+        for n in range(-16, 17):
+            if m == 0 and n == 0:
+                continue
+            ky = (n * fy_step) % pad_H
+            iky = int(round(ky))
+            y_min = max(0, iky - 6)
+            y_max = min(pad_H, iky + 7)
+            x_min = max(0, ikx - 6)
+            x_max = min(F.shape[1], ikx + 7)
+            if y_max > y_min and x_max > x_min:
+                yy = np.arange(y_min, y_max)
+                xx = np.arange(x_min, x_max)
+                dy = np.minimum(np.abs(yy - ky), pad_H - np.abs(yy - ky))
+                dx = np.abs(xx - kx)
+                dist2 = dy[:, None]**2 + dx[None, :]**2
+                dip = 1.0 - 0.95 * np.exp(-dist2 / (2.0 * r_notch**2))
+                F[y_min:y_max, x_min:x_max] *= dip
+                n_notches += 1
+
+    if logger:
+        logger.info("Applied {} discrete 2D harmonic notches. Computing inverse 2D FFT...".format(n_notches))
+
+    res = sfft.irfft2(F, s=(pad_H, pad_W), workers=workers)
+    del F
+
+    if np.issubdtype(dtype, np.integer):
+        info = np.iinfo(dtype)
+        canvas[:] = np.rint(np.clip(res[:H, :W], info.min, info.max)).astype(dtype)
+    else:
+        canvas[:] = res[:H, :W].astype(dtype, copy=False)
+    del res
+
+    canvas.flush()
+    if logger:
+        logger.info("2D discrete harmonic notch de-gridding complete.")
+
+
 # ----------------------------
 # Main
 # ----------------------------
 def main():
     ap = argparse.ArgumentParser(description="2D translation-only tile stitcher (BigStitcher XML).")
     ap.add_argument("--root", required=False, default="", help="Root containing F#### folders")
-    ap.add_argument("--xml", required=True, help="dataset.xml from BigStitcher")
+    ap.add_argument("--xml", required=False, default="", help="dataset.xml from BigStitcher")
+    ap.add_argument("--tile_config", "--coords_csv", default="", help="CSV with tile coords (tile_config.csv or tile_manifest.csv)")
     ap.add_argument("--slice_tag", default="slice0100", help="Only files containing this tag are used")
     ap.add_argument("--out", required=True, help="Output stitched TIFF path")
     ap.add_argument("--tmp", default="", help="Memmap directory (local recommended)")
-    ap.add_argument("--overlap", choices=["max", "overwrite"], default="max")  # IMPORTANT
+    ap.add_argument("--overlap", choices=["max", "overwrite", "blend"], default="max")  # IMPORTANT
+    ap.add_argument("--feather_px", type=int, default=200, help="Feather width for blend overlap in pixels (default: 200)")
+    ap.add_argument("--feather_x", type=int, default=160, help="Horizontal feather width in pixels (default: 160)")
+    ap.add_argument("--feather_y", type=int, default=280, help="Vertical feather width in pixels (default: 280)")
+    ap.add_argument("--flatfield_profile", default="", help="Path to 2D flat-field profile (.npy) for optical vignetting correction")
+    ap.add_argument("--balance_gains", type=int, default=1, help="1=balance inter-tile gains across tissue overlaps")
+    ap.add_argument("--degrid", type=int, default=1, help="1=apply 2D discrete delta harmonic notch de-gridding filter (default: 1)")
+    ap.add_argument("--pitch_x", type=float, default=2328.12, help="Horizontal tile pitch in pixels")
+    ap.add_argument("--pitch_y", type=float, default=2330.35, help="Vertical tile pitch in pixels")
+    ap.add_argument("--tile_crop", default="", help="Crop each input tile: y0,y1,x0,x1 (e.g. 56,2720,0,2492)")
     ap.add_argument("--bigtiff", action="store_true", help="Force BigTIFF output")
     ap.add_argument("--dry_run", action="store_true", help="Compute everything but do not read full pixels or write output")
     ap.add_argument("--log", default="", help="Log file path (optional)")
@@ -461,7 +737,8 @@ def main():
 
     use_direct = bool(args.stacks_list)
     root_dir = Path(args.root).absolute() if args.root else None
-    xml_path = Path(args.xml).absolute()
+    xml_path = Path(args.xml).absolute() if args.xml else None
+    tile_config_path = Path(args.tile_config).absolute() if args.tile_config else None
     out_path = Path(args.out).absolute()
     tmp_dir = Path(args.tmp).absolute() if args.tmp else out_path.parent
     log_path = Path(args.log).absolute() if args.log else None
@@ -478,7 +755,10 @@ def main():
         logger.info("Root       : (direct stacks mode)")
     else:
         logger.info("Root       : {}".format(root_dir))
-    logger.info("XML        : {}".format(xml_path))
+    if xml_path:
+        logger.info("XML        : {}".format(xml_path))
+    if tile_config_path:
+        logger.info("Tile config: {}".format(tile_config_path))
     logger.info("Slice tag  : {}".format(args.slice_tag))
     if use_direct:
         logger.info("Slice index: {}".format(args.slice_index))
@@ -489,6 +769,15 @@ def main():
     logger.info("XML channel: {}".format(args.xml_channel))
     logger.info("Offset     : {}".format(args.force_offset))
     logger.info("Subpixel   : {}".format(bool(args.use_subpixel)))
+    tile_crop = None
+    if args.tile_crop:
+        try:
+            cy0, cy1, cx0, cx1 = [int(v.strip()) for v in args.tile_crop.split(",")]
+            tile_crop = (cy0, cy1, cx0, cx1)
+            logger.info("Tile crop  : y=[{}..{}] x=[{}..{}]".format(cy0, cy1, cx0, cx1))
+        except Exception:
+            logger.error("Invalid --tile_crop format (expected y0,y1,x0,x1): {}".format(args.tile_crop))
+            sys.exit(2)
     if log_path:
         logger.info("Log file   : {}".format(log_path))
 
@@ -517,9 +806,16 @@ def main():
             sys.exit(2)
         logger.info("Found tile TIFFs: {}".format(len(tif_paths)))
 
-    tile_channel_to_setup, setup_to_trans, xml_tiles, xml_channels = load_bigstitcher_maps(xml_path)
-    logger.info("XML tiles range: [{}..{}], count={}".format(min(xml_tiles), max(xml_tiles), len(xml_tiles)))
-    logger.info("XML channels: {}".format(sorted(xml_channels)))
+    if xml_path and xml_path.is_file():
+        tile_channel_to_setup, setup_to_trans, xml_tiles, xml_channels = load_bigstitcher_maps(xml_path)
+        logger.info("XML tiles range: [{}..{}], count={}".format(min(xml_tiles), max(xml_tiles), len(xml_tiles)))
+        logger.info("XML channels: {}".format(sorted(xml_channels)))
+    elif tile_config_path and tile_config_path.exists():
+        tile_channel_to_setup, setup_to_trans, xml_tiles, xml_channels = load_csv_tile_maps(tile_config_path)
+        logger.info("CSV tiles range: [{}..{}], count={}".format(min(xml_tiles), max(xml_tiles), len(xml_tiles)))
+    else:
+        logger.error("Either --xml or --tile_config must be provided and exist")
+        sys.exit(2)
 
     offset = args.force_offset
     logger.info("Using forced offset: xml_tile = F - {}".format(offset))
@@ -556,6 +852,10 @@ def main():
         dtype = sample_img.dtype
         if sample_img.ndim == 3 and sample_img.shape[2] in (3, 4):
             channels = sample_img.shape[2]
+        if tile_crop:
+            cy0, cy1, cx0, cx1 = tile_crop
+            tile_H = cy1 - cy0
+            tile_W = cx1 - cx0
         logger.info("Sample stack: {} | page_shape={} dtype={}".format(sample_path, sample_img.shape, dtype))
 
         for p in stack_paths:
@@ -580,6 +880,9 @@ def main():
             tr = ST[:3, 3] + GRID[:3, 3]
             tx = float(tr[0])
             ty = float(tr[1])
+            if tile_crop:
+                tx += cx0
+                ty += cy0
 
             placements.append((p, tx, ty, tile_H, tile_W))
             placement_map[p] = (tx, ty, tile_H, tile_W)
@@ -596,7 +899,11 @@ def main():
             logger.warning("Unmapped stack tiles under offset {}: {} (first 30) {}".format(offset, len(unmapped_F), sorted(unmapped_F)[:30]))
     else:
         folder_nums = sorted(set([folder_tile_num(p.parent) for p in tif_paths]))
-        logger.info("Folder F range (present for slice): [{}..{}], unique={}".format(min(folder_nums), max(folder_nums), len(folder_nums)))
+        logger.info("Folder tile range (present for slice): [{}..{}], unique={}".format(min(folder_nums), max(folder_nums), len(folder_nums)))
+
+        if offset == 0 and min(folder_nums) == 1 and (0 in xml_tiles) and (max(folder_nums) not in xml_tiles):
+            offset = 1
+            logger.info("Auto-detected 1-based tile IDs with 0-based coordinate map: adjusted offset=1")
 
         unmapped_F = [f for f in folder_nums if (f - offset) not in xml_tiles]
         if unmapped_F:
@@ -635,6 +942,13 @@ def main():
                 logger.info("Sample tile: {} | shape={} dtype={}".format(p, shp, dt))
 
             H, W = shp[0], shp[1]
+            if tile_crop:
+                cy0, cy1, cx0, cx1 = tile_crop
+                H = cy1 - cy0
+                W = cx1 - cx0
+                tx += cx0
+                ty += cy0
+
             placements.append((p, tx, ty, H, W))
             placement_map[p] = (tx, ty, H, W)
 
@@ -672,9 +986,44 @@ def main():
     mm_path = tmp_dir / (out_path.stem + ".memmap")
     shape = (out_H, out_W, ch) if channels else (out_H, out_W)
 
+    ff_profile = None
+    if getattr(args, "flatfield_profile", None) and os.path.isfile(args.flatfield_profile):
+        logger.info("Loading flat-field profile: {}".format(args.flatfield_profile))
+        try:
+            import scipy.ndimage as ndi
+            ff_raw = np.load(args.flatfield_profile)
+            tile_h_ref, tile_w_ref = placements[0][3], placements[0][4]
+            if ff_raw.shape != (tile_h_ref, tile_w_ref):
+                logger.info("Rescaling flat-field profile from {} to ({}, {})...".format(ff_raw.shape, tile_h_ref, tile_w_ref))
+                ff_profile = ndi.zoom(ff_raw, (float(tile_h_ref) / ff_raw.shape[0], float(tile_w_ref) / ff_raw.shape[1]), order=1).astype(np.float32)
+            else:
+                ff_profile = ff_raw.astype(np.float32)
+            ff_profile = np.clip(ff_profile, 0.4, 2.0)
+            logger.info("Flat-field profile ready (min={:.3f}, max={:.3f}, shape={})".format(
+                float(ff_profile.min()), float(ff_profile.max()), ff_profile.shape
+            ))
+        except Exception as e:
+            logger.error("Failed to load flat-field profile: {}".format(repr(e)))
+            sys.exit(5)
+
     logger.info("Allocating memmap canvas: {}".format(mm_path))
     canvas = np.memmap(str(mm_path), mode="w+", dtype=dtype, shape=shape)
     canvas[:] = 0
+
+    do_blend = (args.overlap == "blend")
+    if do_blend:
+        acc_path = tmp_dir / (out_path.stem + "_acc.memmap")
+        w_path = tmp_dir / (out_path.stem + "_w.memmap")
+        logger.info("Allocating blend accumulator memmaps: {} and {}".format(acc_path, w_path))
+        canvas_acc = np.memmap(str(acc_path), mode="w+", dtype=np.float32, shape=shape)
+        canvas_w = np.memmap(str(w_path), mode="w+", dtype=np.float32, shape=shape)
+        canvas_acc[:] = 0.0
+        canvas_w[:] = 0.0
+        cached_w = {}
+
+    gain_map = {}
+    if do_blend and args.balance_gains and not use_direct and not args.dry_run:
+        gain_map = solve_tile_gains(placements, ff_profile=ff_profile, tile_crop=tile_crop, ds=8, logger=logger)
 
     logger.info("Pasting tiles...")
     if use_direct:
@@ -705,6 +1054,19 @@ def main():
                 continue
 
             tx, ty, H, W = placement
+            if tile_crop:
+                cy0, cy1, cx0, cx1 = tile_crop
+                img = img[cy0:cy1, cx0:cx1]
+            if ff_profile is not None:
+                img_flat = img.astype(np.float32) / ff_profile
+                if not do_blend:
+                    if np.issubdtype(dtype, np.integer):
+                        info = np.iinfo(dtype)
+                        img = np.rint(np.clip(img_flat, info.min, info.max)).astype(dtype)
+                    else:
+                        img = img_flat.astype(dtype)
+                else:
+                    img = img_flat
             H, W = img.shape[0], img.shape[1]
 
             x0_f = tx - min_x
@@ -728,7 +1090,15 @@ def main():
                 logger.warning("Tile out of bounds for {}: ({}, {}) exceeds canvas {}".format(p, x1, y1, canvas.shape))
                 continue
 
-            if args.overlap == "overwrite":
+            if do_blend:
+                w_tile = cached_w.get((H, W))
+                if w_tile is None:
+                    w_tile = make_feather_weight(H, W, args.feather_px, channels=channels)
+                    cached_w[(H, W)] = w_tile
+                w_eff = w_tile * (img > 0)
+                canvas_acc[y0:y1, x0:x1, ...] += img.astype(np.float32, copy=False) * w_eff
+                canvas_w[y0:y1, x0:x1, ...] += w_eff
+            elif args.overlap == "overwrite":
                 canvas[y0:y1, x0:x1, ...] = img
             else:
                 canvas[y0:y1, x0:x1, ...] = np.maximum(canvas[y0:y1, x0:x1, ...], img)
@@ -744,6 +1114,13 @@ def main():
                 del canvas
             except Exception:
                 pass
+            if do_blend:
+                try:
+                    del canvas_acc, canvas_w
+                    os.remove(str(acc_path))
+                    os.remove(str(w_path))
+                except Exception:
+                    pass
             try:
                 os.remove(str(mm_path))
             except Exception:
@@ -752,6 +1129,23 @@ def main():
     else:
         for idx, (p, tx, ty, H, W) in enumerate(placements, 1):
             img = tiff.imread(str(p))
+            if tile_crop:
+                cy0, cy1, cx0, cx1 = tile_crop
+                img = img[cy0:cy1, cx0:cx1]
+            gain = gain_map.get(p, 1.0)
+            if ff_profile is not None:
+                img_flat = (img.astype(np.float32) / ff_profile) * gain
+                if not do_blend:
+                    if np.issubdtype(dtype, np.integer):
+                        info = np.iinfo(dtype)
+                        img = np.rint(np.clip(img_flat, info.min, info.max)).astype(dtype)
+                    else:
+                        img = img_flat.astype(dtype)
+                else:
+                    img = img_flat
+            elif gain != 1.0:
+                img = (img.astype(np.float32) * gain).astype(dtype)
+            H, W = img.shape[0], img.shape[1]
 
             x0_f = tx - min_x
             y0_f = ty - min_y
@@ -772,7 +1166,15 @@ def main():
             x1 = x0 + W
             y1 = y0 + H
 
-            if args.overlap == "overwrite":
+            if do_blend:
+                w_tile = cached_w.get((H, W))
+                if w_tile is None:
+                    w_tile = make_feather_weight(H, W, feather_px=args.feather_px, feather_x=args.feather_x, feather_y=args.feather_y, channels=channels)
+                    cached_w[(H, W)] = w_tile
+                w_eff = w_tile * (img > 0)
+                canvas_acc[y0:y1, x0:x1, ...] += img.astype(np.float32, copy=False) * w_eff
+                canvas_w[y0:y1, x0:x1, ...] += w_eff
+            elif args.overlap == "overwrite":
                 canvas[y0:y1, x0:x1, ...] = img
             else:
                 canvas[y0:y1, x0:x1, ...] = np.maximum(canvas[y0:y1, x0:x1, ...], img)
@@ -780,7 +1182,33 @@ def main():
             if idx % args.progress_every == 0 or idx == len(placements):
                 logger.info("Pasted {}/{}".format(idx, len(placements)))
 
-    canvas.flush()
+    if do_blend:
+        logger.info("Normalizing blended canvas...")
+        chunk_rows = 1024
+        for r0 in range(0, out_H, chunk_rows):
+            r1 = min(out_H, r0 + chunk_rows)
+            acc_blk = canvas_acc[r0:r1]
+            w_blk = canvas_w[r0:r1]
+            valid = w_blk > 0
+            norm_blk = np.zeros_like(acc_blk)
+            norm_blk[valid] = acc_blk[valid] / w_blk[valid]
+            if np.issubdtype(dtype, np.integer):
+                info = np.iinfo(dtype)
+                canvas[r0:r1] = np.rint(np.clip(norm_blk, info.min, info.max)).astype(dtype)
+            else:
+                canvas[r0:r1] = norm_blk.astype(dtype, copy=False)
+        canvas.flush()
+        del canvas_acc, canvas_w
+        try:
+            os.remove(str(acc_path))
+            os.remove(str(w_path))
+        except Exception:
+            pass
+
+        if args.degrid:
+            apply_harmonic_degridding(canvas, pitch_x=args.pitch_x, pitch_y=args.pitch_y, workers=16, logger=logger)
+    else:
+        canvas.flush()
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     use_bigtiff = args.bigtiff or (gib(est_bytes) > 3.5)

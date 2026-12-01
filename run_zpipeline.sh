@@ -6,7 +6,7 @@ set -euo pipefail
 # -------------------------
 if [[ $# -lt 5 ]]; then
   echo "Usage: $0 <INPUT_ROOT> <OUT_ROOT> <GROUP> <WL> <DATASET_XML>"
-  echo "Example: $0 /data/raw_dataset /data/stitched_outputs A1 ch01 /data/bigstitcher_dataset.xml"
+  echo "Example: $0 /mnt/nfs/.../20260315-1k-1733gene /mnt/nfs/.../stitched_outputs A2 ch03 ./20260315-1k-1733gene_A2_round1_ch03_ch04.xml"
   exit 1
 fi
 
@@ -18,6 +18,11 @@ canon_path() {
     realpath "$p"
   fi
 }
+
+# Ensure a modern python environment with tifffile / zarr is used if available
+if [[ -x "/home/someshbalani/miniforge3/bin/python3" ]]; then
+  export PATH="/home/someshbalani/miniforge3/bin:$PATH"
+fi
 
 INPUT_ROOT="$(canon_path "$1")"
 OUT_ROOT="$(realpath "$2")"
@@ -61,7 +66,10 @@ Z_END="${Z_END:-201}"
 # stitch behavior
 OVERWRITE="${OVERWRITE:-0}"       # 1 to overwrite outputs
 DRY_RUN="${DRY_RUN:-0}"           # 1 = stitcher dry-run only
-OVERLAP="${OVERLAP:-max}"         # max is usually what you want for fluoro
+OVERLAP="${OVERLAP:-max}"         # max is usually what you want for fluoro, blend for feathering
+FEATHER_PX="${FEATHER_PX:-200}"   # feather width for blend overlap in pixels
+FLATFIELD_PROFILE="${FLATFIELD_PROFILE:-}" # optional 2D flat-field profile (.npy)
+TILE_CROP="${TILE_CROP:-}"         # optional tile crop y0,y1,x0,x1 (e.g. 56,2720,0,2492)
 XML_CHANNEL="${XML_CHANNEL:-0}"   # for THIS dataset it doesn't matter (channels identical)
 FORCE_OFFSET="${FORCE_OFFSET:-0}" # deterministic; for your extracted F#### folders this is right
 DIRECT_FROM_STACKS="${DIRECT_FROM_STACKS:-1}" # 1 = stitch directly from stacks (no tile TIFFs)
@@ -96,6 +104,7 @@ echo "WORK_ROOT    : $WORK_ROOT"
 echo "TMP_ROOT     : $TMP_ROOT"
 echo "DRY_RUN      : $DRY_RUN"
 echo "OVERLAP      : $OVERLAP"
+echo "FEATHER_PX   : $FEATHER_PX"
 echo "XML_CHANNEL  : $XML_CHANNEL"
 echo "FORCE_OFFSET : $FORCE_OFFSET"
 echo "RETRIES      : $RETRIES"
@@ -117,9 +126,15 @@ mkdir -p "$TMPDIR"
 SLICE_LIST="$(mktemp -p "$TMPDIR" zslice_list.XXXXXX)"
 trap 'rm -f "$SLICE_LIST"' EXIT
 
-for z in $(seq "$Z_START" "$Z_END"); do
-  echo "$z" >> "$SLICE_LIST"
-done
+if [[ -n "${SLICES:-}" ]]; then
+  for z in $SLICES; do
+    echo "$z" >> "$SLICE_LIST"
+  done
+else
+  for z in $(seq "$Z_START" "$Z_END"); do
+    echo "$z" >> "$SLICE_LIST"
+  done
+fi
 
 run_one() {
   local z="$1"
@@ -138,9 +153,16 @@ run_one() {
     --stitcher_py "$(realpath ./stitcher.py)"
     --kdu_script "$(realpath ./stitchTIF_JP2.sh)"
     --overlap "$OVERLAP"
+    --feather_px "$FEATHER_PX"
     --xml_channel "$XML_CHANNEL"
     --force_offset "$FORCE_OFFSET"
   )
+  if [[ -n "$TILE_CROP" ]]; then
+    cmd+=(--tile_crop "$TILE_CROP")
+  fi
+  if [[ -n "$FLATFIELD_PROFILE" ]]; then
+    cmd+=(--flatfield_profile "$FLATFIELD_PROFILE")
+  fi
   cmd+=(--output_layout "$OUTPUT_LAYOUT" --keep_tiff "$KEEP_TIFF")
   if [[ -n "$INPUT_SUBDIR" ]]; then
     cmd+=(--input_subdir "$INPUT_SUBDIR")
@@ -201,11 +223,11 @@ run_one() {
 
 export -f run_one
 export INPUT_ROOT OUT_ROOT GROUP WL DATASET_XML WORK_ROOT TMP_ROOT
-export RETRIES BACKOFF PAGE_TIMEOUT KDU_THREADS OVERWRITE DRY_RUN OVERLAP XML_CHANNEL FORCE_OFFSET DIRECT_FROM_STACKS SKIP_EXISTING_TILES RSYNC_EACH RSYNC_DEST RSYNC_DEST_DIR RSYNC_SSH_KEY RSYNC_OPTS
+export RETRIES BACKOFF PAGE_TIMEOUT KDU_THREADS OVERWRITE DRY_RUN OVERLAP FEATHER_PX FLATFIELD_PROFILE TILE_CROP XML_CHANNEL FORCE_OFFSET DIRECT_FROM_STACKS SKIP_EXISTING_TILES RSYNC_EACH RSYNC_DEST RSYNC_DEST_DIR RSYNC_SSH_KEY RSYNC_OPTS OUTPUT_LAYOUT KEEP_TIFF INPUT_SUBDIR LOG_ROOT
 
-# IMPORTANT: pass the slice as $1 inside bash -lc
+# IMPORTANT: pass the slice as $1 inside bash -c
 # (this avoids the common "$@" confusion)
-cat "$SLICE_LIST" | xargs -n 1 -P "$JOBS" bash -lc 'run_one "$1"' _
+cat "$SLICE_LIST" | xargs -n 1 -P "$JOBS" bash -c 'run_one "$1"' _
 
 echo
 echo "DONE. Outputs under: $OUT_ROOT/$GROUP/$WL"
